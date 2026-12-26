@@ -1,69 +1,67 @@
-"""python practical.py [image_root]. Install torch torchvision pillow numpy scikit-learn.
-Optional root must contain train, val and test, each with good and anomaly folders.
-Use independent labeled splits. Without a root, generate synthetic glass bottle sketches.
+"""python practical.py /path/to/bottle
+Use the original MVTec AD glass bottle folders. Install torch torchvision pillow numpy.
+Keep the dataset and all generated features local. No synthetic fallback.
 """
-from pathlib import Path
+import argparse
 import hashlib
-import sys
+from pathlib import Path
 import numpy as np
 import torch
-from PIL import Image, ImageDraw
+from PIL import Image
 from torchvision.models import resnet18, ResNet18_Weights
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import f1_score
+from torchvision.transforms import Compose, Resize, ToTensor, Normalize
 
-torch.set_num_threads(2)
-rng = np.random.default_rng(42)
-weights = ResNet18_Weights.DEFAULT
-net = resnet18(weights=weights)
-net.fc = torch.nn.Identity()
-net.eval()
-transform = weights.transforms()
-root = Path(sys.argv[1]) if len(sys.argv)>1 else None
-seen = set()
 
-def sketch(defect):
-    im = Image.new('RGB',(256,256),'whitesmoke')
-    pen = ImageDraw.Draw(im)
-    x,y = map(int,rng.integers(-8,9,2))
-    pen.ellipse((42+x,42+y,214+x,214+y),fill='lightcyan',outline='teal',width=10)
-    pen.ellipse((68+x,68+y,188+x,188+y),outline='slategray',width=4)
-    pen.ellipse((98+x,98+y,158+x,158+y),outline='cadetblue',width=3)
-    if defect:
-        pen.line([(128+x,45+y),(110+x,81+y),(132+x,91+y),(99+x,126+y)],fill='black',width=int(rng.integers(2,7)))
-    return im
+def extractor():
+    net = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1).eval()
+    trunk = torch.nn.Sequential(*list(net.children())[:6])
+    transform = Compose([Resize((224, 224)), ToTensor(),
+                         Normalize([.485, .456, .406], [.229, .224, .225])])
 
-def samples(split,label,count):
-    if root is None:
-        for _ in range(count):
-            yield sketch(label)
-    else:
-        folder = root / split / ['good','anomaly'][label]
-        for p in sorted(folder.iterdir()):
-            if p.suffix.lower() in {'.jpg','.jpeg','.png','.bmp'}:
-                with Image.open(p) as im:
-                    yield im.convert('RGB')
+    @torch.inference_mode()
+    def encode(images):
+        low = trunk(torch.stack([transform(im.convert('RGB')) for im in images]))
+        high = net.layer3(low)
+        low = torch.nn.functional.avg_pool2d(low, 3, 2, 1)
+        high = torch.nn.functional.avg_pool2d(high, 3, 1, 1)
+        features = torch.cat([torch.nn.functional.normalize(t, dim=1) for t in (low, high)], 1)
+        return features.flatten(2).transpose(1, 2).contiguous().numpy()
+    return encode
 
-out = {'source':'synthetic sketches' if root is None else 'local labeled images'}
-for split,count in [('train',32),('val',12),('test',12)]:
-    inputs,labels = [],[]
-    for label in [0,1]:
-        for im in samples(split,label,count):
-            key = hashlib.sha256(im.tobytes()).digest()
+
+def main(root):
+    torch.set_num_threads(2)
+    counts = {'train/good': 209, 'test/good': 20, 'test/broken_large': 20,
+              'test/broken_small': 22, 'test/contamination': 21}
+    paths = []
+    for folder, expected in counts.items():
+        files = sorted((root / folder).glob('*.png'))
+        if len(files) != expected:
+            raise ValueError(f'{folder}: expected {expected} PNGs, found {len(files)}')
+        paths.extend(files)
+    encode = extractor()
+    seen, batches = set(), []
+    for start in range(0, len(paths), 8):
+        images = []
+        for path in paths[start:start+8]:
+            with Image.open(path) as im:
+                image = im.convert('RGB')
+            key = hashlib.sha256(image.tobytes()).digest()
             if key in seen:
-                if root is None:
-                    continue
-                raise ValueError('Duplicate image detected. Check splits.')
+                raise ValueError(f'Duplicate image: {path}')
             seen.add(key)
-            inputs.append(transform(im))
-            labels.append(label)
-    if set(labels)!={0,1}:
-        raise ValueError('Both classes are required for '+split)
-    with torch.inference_mode():
-        features = torch.cat([net(torch.stack(inputs[i:i+16])) for i in range(0,len(inputs),16)])
-    out[split] = features.numpy()
-    out[split+'_y'] = np.array(labels)
-    print(split,features.shape)
-model = LogisticRegression(max_iter=1000).fit(out['train'],out['train_y'])
-print(out['source'],'validation F1',f1_score(out['val_y'],model.predict(out['val'])))
-np.savez_compressed('features.npz',**out)
+            images.append(image)
+        batches.append(encode(images))
+    features = np.concatenate(batches)
+    assert features.shape == (292, 196, 384) and np.isfinite(features).all()
+    order = np.random.default_rng(42).permutation(209)
+    np.savez('mvtec_features.npz', reference=features[order[:169]],
+             calibration=features[order[169:]], test=features[209:],
+             names=[p.relative_to(root).as_posix() for p in paths[209:]])
+    print('Extracted', len(seen), 'unique images. Reference 169, calibration 40, test 83.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('root', type=Path)
+    main(parser.parse_args().root)
