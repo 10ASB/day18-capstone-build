@@ -17,9 +17,11 @@ def validate(path):
                     raise ValueError(f'Duplicate feature map in {key}')
                 seen.add(digest)
             # Two unit-normalized feature blocks yield a squared norm of two.
-            norms = np.einsum('npc,npc->np', features, features)
-            if not np.allclose(norms, 2, atol=1e-5):
-                raise ValueError(f'Unexpected feature scaling in {key}')
+            # A large layer can hide a zero layer when only the total is checked.
+            for block in (features[:, :, :128], features[:, :, 128:]):
+                norms = np.einsum('npc,npc->np', block, block)
+                if not np.allclose(norms, 1, atol=1e-5):
+                    raise ValueError(f'Unexpected feature scaling in {key}')
         names = data['names'].tolist()
         counts = Counter(name.split('/')[1] for name in names)
         expected = {'good':20, 'broken_large':20, 'broken_small':22, 'contamination':21}
