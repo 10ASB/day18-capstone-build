@@ -8,6 +8,7 @@ import numpy as np
 def validate(path):
     seen = set()
     with np.load(path, allow_pickle=False) as data:
+        validate_names(data['names'])
         for key, count in [('reference',169), ('calibration',40), ('test',83)]:
             features = data[key]
             if features.shape != (count,196,384) or not np.isfinite(features).all():
@@ -23,7 +24,6 @@ def validate(path):
                 norms = np.einsum('npc,npc->np', block, block)
                 if not np.allclose(norms, 1, atol=1e-5):
                     raise ValueError(f'Unexpected feature scaling in {key}')
-        validate_names(data['names'])
     return len(seen)
 
 
@@ -34,6 +34,10 @@ def validate_names(names):
     paths = names.tolist()
     if any(not re.fullmatch(r'test/[a-z_]+/[0-9]{3}[.]png', path) for path in paths):
         raise ValueError('Expected test/category/NNN.png paths')
+    for path in paths:
+        _, group, filename = path.split('/')
+        if int(filename[:3]) >= expected.get(group, 0):
+            raise ValueError(f'Unknown test image: {path}')
     counts = Counter(path.split('/')[1] for path in paths)
     if len(set(paths)) != len(paths) or counts != expected:
         raise ValueError('Unexpected test filenames or class counts')
